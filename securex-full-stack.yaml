@@ -1,0 +1,1748 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Secure-X (TOP1 Team) - AWS Zero-Trust Cloud Architecture & Automated Threat Containment.
+  Full stack, organized by team member: PART 1 Network (P1), PART 2 IAM & KMS (P2), PART 3 S3 & Macie (P3),
+  PART 4 Hardened EC2 Baseline (P4), PART 5 Logging & Detection (P5), PART 6 Containment, ALB & Standby ASG (P6).
+  Deploy in us-east-1 (the containment Lambda source is pinned to us-east-1).
+
+# ============================================================================
+# PARAMETERS & CONDITIONS
+# ============================================================================
+Parameters:
+  GoldenAMIId:
+    Type: AWS::EC2::Image::Id
+    Description: securex-golden-ami-v1 (securex_web.py + securex-web.service pre-baked, EBS snapshot encrypted with alias/securex-data-key)
+  RootDeviceName:
+    Type: String
+    Default: /dev/xvda
+    Description: Root device name of the AMIs (Amazon Linux = /dev/xvda)
+  S3PrefixListId:
+    Type: String
+    Default: pl-63a5400a
+    Description: AWS-managed S3 prefix list ID for the deployment region (us-east-1 = pl-63a5400a)
+  AlertEmail:
+    Type: String
+    Default: ""
+    Description: Optional email address subscribed to securex-security-alerts (leave empty to skip)
+  EnableBaselineInstance:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Set to true to launch the P4 hardened baseline instance securex-app-01
+  BaselineAMIId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: Amazon Linux AMI for the P4 baseline instance (only used when EnableBaselineInstance=true)
+  VpcCidr:
+    Type: String
+    Default: 10.60.0.0/16
+  AppSubnetACidr:
+    Type: String
+    Default: 10.60.10.0/24
+  AppSubnetBCidr:
+    Type: String
+    Default: 10.60.11.0/24
+  DataSubnetBCidr:
+    Type: String
+    Default: 10.60.20.0/24
+
+Conditions:
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
+  EnableBaselineInstance: !Equals [!Ref EnableBaselineInstance, "true"]
+
+Resources:
+  # ==========================================================================
+  # ==========================================================================
+  # PART 1 - NETWORK & PRIVATE CONNECTIVITY
+  # Owner: Mohamed Ayman (IAM user: mohamed-ayman)  |  Stage: P1
+  # ==========================================================================
+  # ==========================================================================
+  SecureXVPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - {Key: Name, Value: securex-vpc}
+        - {Key: Project, Value: SecureX}
+        - {Key: Environment, Value: Project}
+        - {Key: Owner, Value: P1}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  AppPrivateSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref SecureXVPC
+      CidrBlock: !Ref AppSubnetACidr
+      AvailabilityZone: !Sub "${AWS::Region}a"
+      MapPublicIpOnLaunch: false
+      Tags:
+        - {Key: Name, Value: securex-app-private-a}
+        - {Key: Project, Value: SecureX}
+        - {Key: Environment, Value: Project}
+        - {Key: Owner, Value: P1}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  AppPrivateSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref SecureXVPC
+      CidrBlock: !Ref AppSubnetBCidr
+      AvailabilityZone: !Sub "${AWS::Region}b"
+      MapPublicIpOnLaunch: false
+      Tags:
+        - {Key: Name, Value: securex-app-private-b}
+        - {Key: Project, Value: SecureX}
+        - {Key: Environment, Value: Project}
+        - {Key: Owner, Value: P1}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  DataPrivateSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref SecureXVPC
+      CidrBlock: !Ref DataSubnetBCidr
+      AvailabilityZone: !Sub "${AWS::Region}b"
+      MapPublicIpOnLaunch: false
+      Tags:
+        - {Key: Name, Value: securex-data-private-b}
+        - {Key: Project, Value: SecureX}
+        - {Key: Environment, Value: Project}
+        - {Key: Owner, Value: P1}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  AppRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref SecureXVPC
+      Tags:
+        - {Key: Name, Value: securex-app-rt}
+        - {Key: Project, Value: SecureX}
+        - {Key: Environment, Value: Project}
+        - {Key: Owner, Value: P1}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  DataRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref SecureXVPC
+      Tags:
+        - {Key: Name, Value: securex-data-rt}
+        - {Key: Project, Value: SecureX}
+        - {Key: Environment, Value: Project}
+        - {Key: Owner, Value: P1}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  AppSubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref AppPrivateSubnetA
+      RouteTableId: !Ref AppRouteTable
+
+  AppSubnetBRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref AppPrivateSubnetB
+      RouteTableId: !Ref AppRouteTable
+
+  DataSubnetBRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref DataPrivateSubnetB
+      RouteTableId: !Ref DataRouteTable
+
+  # ---- Security Groups (SG-to-SG rules are standalone resources to avoid circular dependencies) ----
+  ALBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: securex-alb-sg
+      GroupDescription: Secure-X internal ALB security group
+      VpcId: !Ref SecureXVPC
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: !Ref VpcCidr, Description: HTTP 80 from VPC CIDR}
+      SecurityGroupEgress:
+        - {IpProtocol: "-1", CidrIp: 127.0.0.1/32, Description: Placeholder that removes the default allow-all egress (no-op loopback)}
+      Tags:
+        - {Key: Name, Value: securex-alb-sg}
+        - {Key: Project, Value: SecureX}
+        - {Key: Environment, Value: Project}
+        - {Key: Owner, Value: P1}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  WorkloadSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: securex-workload-sg
+      GroupDescription: Secure-X workload (EC2) security group
+      VpcId: !Ref SecureXVPC
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, DestinationPrefixListId: !Ref S3PrefixListId, Description: HTTPS to S3 prefix list via Gateway Endpoint}
+      Tags:
+        - {Key: Name, Value: securex-workload-sg}
+        - {Key: Project, Value: SecureX}
+        - {Key: Environment, Value: Project}
+        - {Key: Owner, Value: P1}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  EndpointsSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: securex-endpoints-sg
+      GroupDescription: Secure-X interface VPC endpoints (SSM PrivateLink) security group
+      VpcId: !Ref SecureXVPC
+      SecurityGroupEgress:
+        - {IpProtocol: "-1", CidrIp: 127.0.0.1/32, Description: Placeholder that removes the default allow-all egress (no-op loopback)}
+      Tags:
+        - {Key: Name, Value: securex-endpoints-sg}
+        - {Key: Project, Value: SecureX}
+        - {Key: Environment, Value: Project}
+        - {Key: Owner, Value: P1}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  QuarantineSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: securex-quarantine-sg
+      GroupDescription: Secure-X quarantine - 0 inbound, 0 effective outbound (complete isolation)
+      VpcId: !Ref SecureXVPC
+      SecurityGroupEgress:
+        - {IpProtocol: "-1", CidrIp: 127.0.0.1/32, Description: Placeholder that removes the default allow-all egress (no-op loopback)}
+      Tags:
+        - {Key: Name, Value: securex-quarantine-sg}
+        - {Key: Project, Value: SecureX}
+        - {Key: Environment, Value: Project}
+        - {Key: Owner, Value: P1}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  ALBIngressFromWorkload:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !GetAtt ALBSecurityGroup.GroupId
+      IpProtocol: tcp
+      FromPort: 80
+      ToPort: 80
+      SourceSecurityGroupId: !GetAtt WorkloadSecurityGroup.GroupId
+      Description: HTTP 80 from securex-workload-sg (SSM relay hop)
+
+  ALBEgressToWorkload:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !GetAtt ALBSecurityGroup.GroupId
+      IpProtocol: tcp
+      FromPort: 8000
+      ToPort: 8000
+      DestinationSecurityGroupId: !GetAtt WorkloadSecurityGroup.GroupId
+      Description: TCP 8000 to securex-workload-sg targets
+
+  WorkloadIngressFromALB:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !GetAtt WorkloadSecurityGroup.GroupId
+      IpProtocol: tcp
+      FromPort: 8000
+      ToPort: 8000
+      SourceSecurityGroupId: !GetAtt ALBSecurityGroup.GroupId
+      Description: TCP 8000 from securex-alb-sg
+
+  WorkloadEgressToALB:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !GetAtt WorkloadSecurityGroup.GroupId
+      IpProtocol: tcp
+      FromPort: 80
+      ToPort: 80
+      DestinationSecurityGroupId: !GetAtt ALBSecurityGroup.GroupId
+      Description: TCP 80 to securex-alb-sg
+
+  WorkloadEgressToEndpoints:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !GetAtt WorkloadSecurityGroup.GroupId
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      DestinationSecurityGroupId: !GetAtt EndpointsSecurityGroup.GroupId
+      Description: HTTPS 443 to securex-endpoints-sg (SSM PrivateLink)
+
+  EndpointsIngressFromWorkload:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !GetAtt EndpointsSecurityGroup.GroupId
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      SourceSecurityGroupId: !GetAtt WorkloadSecurityGroup.GroupId
+      Description: HTTPS 443 from securex-workload-sg
+
+  # ---- VPC Endpoints ----
+  S3GatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref SecureXVPC
+      VpcEndpointType: Gateway
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.s3"
+      RouteTableIds:
+        - !Ref AppRouteTable
+        - !Ref DataRouteTable
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowReadAllObjectsInSecureXDataBucket
+            Effect: Allow
+            Principal: "*"
+            Action:
+              - s3:GetObject
+              - s3:ListBucket
+            Resource:
+              - !Sub "arn:aws:s3:::securex-data-${AWS::AccountId}-top1team"
+              - !Sub "arn:aws:s3:::securex-data-${AWS::AccountId}-top1team/*"
+          - Sid: AllowScopedWriteOnlyToDemoPrefix
+            Effect: Allow
+            Principal: "*"
+            Action:
+              - s3:PutObject
+            Resource: !Sub "arn:aws:s3:::securex-data-${AWS::AccountId}-top1team/demo/*"
+
+  SSMInterfaceEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref SecureXVPC
+      VpcEndpointType: Interface
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.ssm"
+      SubnetIds:
+        - !Ref AppPrivateSubnetA
+      SecurityGroupIds:
+        - !Ref EndpointsSecurityGroup
+      PrivateDnsEnabled: true
+
+  SSMMessagesInterfaceEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref SecureXVPC
+      VpcEndpointType: Interface
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.ssmmessages"
+      SubnetIds:
+        - !Ref AppPrivateSubnetA
+      SecurityGroupIds:
+        - !Ref EndpointsSecurityGroup
+      PrivateDnsEnabled: true
+
+  # ==========================================================================
+  # ==========================================================================
+  # PART 2 - IAM SERVICE ROLES & KMS CRYPTOGRAPHY
+  # Owner: Ahmed Ehab (IAM user: Ahmed-Ehab)  |  Stage: P2
+  # ==========================================================================
+  # ==========================================================================
+  SecureXDataKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: Secure-X Customer Managed Key (S3, EBS, forensic snapshots, CloudTrail)
+      Enabled: true
+      EnableKeyRotation: true
+      KeySpec: SYMMETRIC_DEFAULT
+      KeyUsage: ENCRYPT_DECRYPT
+      KeyPolicy:
+        Version: "2012-10-17"
+        Id: securex-data-key-policy
+        Statement:
+          - Sid: EnableIAMUserPermissions
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:aws:iam::${AWS::AccountId}:root"
+            Action: "kms:*"
+            Resource: "*"
+          # Principals below are matched via aws:PrincipalArn so the key policy never fails
+          # validation in accounts where these users / service-linked roles do not exist yet.
+          - Sid: AllowAccessForKeyAdministrators
+            Effect: Allow
+            Principal:
+              AWS: "*"
+            Action:
+              - "kms:Create*"
+              - "kms:Describe*"
+              - "kms:Enable*"
+              - "kms:List*"
+              - "kms:Put*"
+              - "kms:Update*"
+              - "kms:Revoke*"
+              - "kms:Disable*"
+              - "kms:Get*"
+              - "kms:Delete*"
+              - "kms:TagResource"
+              - "kms:UntagResource"
+              - "kms:ScheduleKeyDeletion"
+              - "kms:CancelKeyDeletion"
+            Resource: "*"
+            Condition:
+              ArnEquals:
+                "aws:PrincipalArn":
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:user/Ahmed-Ehab"
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:user/Donia-Elmasry"
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:user/Ghada-AboElfadl"
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:user/mohamed-ayman"
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:user/Rana-Abdelsalam"
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:user/Youssef-Salem"
+          - Sid: AllowCloudTrailEncryptLogs
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: "kms:GenerateDataKey*"
+            Resource: "*"
+            Condition:
+              StringEquals:
+                "aws:SourceArn": !Sub "arn:aws:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/securex-audit-trail"
+              StringLike:
+                "kms:EncryptionContext:aws:cloudtrail:arn": !Sub "arn:aws:cloudtrail:*:${AWS::AccountId}:trail/*"
+          - Sid: AllowCloudTrailDescribeKey
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: "kms:DescribeKey"
+            Resource: "*"
+            Condition:
+              StringEquals:
+                "aws:SourceArn": !Sub "arn:aws:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/securex-audit-trail"
+          - Sid: AllowMacieToDecryptS3Objects
+            Effect: Allow
+            Principal:
+              AWS: "*"
+            Action:
+              - "kms:Decrypt"
+              - "kms:DescribeKey"
+            Resource: "*"
+            Condition:
+              ArnEquals:
+                "aws:PrincipalArn": !Sub "arn:aws:iam::${AWS::AccountId}:role/aws-service-role/macie.amazonaws.com/AWSServiceRoleForAmazonMacie"
+          - Sid: AllowAutoScalingServiceRoleKMSBase
+            Effect: Allow
+            Principal:
+              AWS: "*"
+            Action:
+              - "kms:Encrypt"
+              - "kms:Decrypt"
+              - "kms:ReEncrypt*"
+              - "kms:GenerateDataKey*"
+              - "kms:DescribeKey"
+            Resource: "*"
+            Condition:
+              ArnEquals:
+                "aws:PrincipalArn": !Sub "arn:aws:iam::${AWS::AccountId}:role/aws-service-role/autoscaling.amazonaws.com/AWSServiceRoleForAutoScaling"
+          - Sid: AllowAutoScalingServiceRoleKMSGrants
+            Effect: Allow
+            Principal:
+              AWS: "*"
+            Action:
+              - "kms:CreateGrant"
+              - "kms:ListGrants"
+              - "kms:RevokeGrant"
+            Resource: "*"
+            Condition:
+              ArnEquals:
+                "aws:PrincipalArn": !Sub "arn:aws:iam::${AWS::AccountId}:role/aws-service-role/autoscaling.amazonaws.com/AWSServiceRoleForAutoScaling"
+              Bool:
+                "kms:GrantIsForAWSResource": "true"
+      Tags:
+        - {Key: Name, Value: securex-data-key}
+        - {Key: Project, Value: SecureX}
+        - {Key: Environment, Value: Project}
+        - {Key: Owner, Value: P2}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  SecureXDataKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: alias/securex-data-key
+      TargetKeyId: !Ref SecureXDataKey
+
+  EC2WorkloadRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: securex-ec2-lab-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: securex-ec2-workload-policy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: AllowListDataBucket
+                Effect: Allow
+                Action:
+                  - s3:ListBucket
+                  - s3:GetBucketLocation
+                Resource: !Sub "arn:aws:s3:::securex-data-${AWS::AccountId}-top1team"
+              - Sid: AllowReadAllDataObjects
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                Resource: !Sub "arn:aws:s3:::securex-data-${AWS::AccountId}-top1team/*"
+              - Sid: AllowWriteOnlyDemoPrefix
+                Effect: Allow
+                Action:
+                  - s3:PutObject
+                Resource: !Sub "arn:aws:s3:::securex-data-${AWS::AccountId}-top1team/demo/*"
+              - Sid: AllowKMSForS3DataBucket
+                Effect: Allow
+                Action:
+                  - kms:Decrypt
+                  - kms:Encrypt
+                  - "kms:GenerateDataKey*"
+                  - kms:DescribeKey
+                Resource: !GetAtt SecureXDataKey.Arn
+                Condition:
+                  StringEquals:
+                    "kms:ViaService": !Sub "s3.${AWS::Region}.amazonaws.com"
+      Tags:
+        - {Key: Name, Value: securex-ec2-lab-role}
+        - {Key: Project, Value: SecureX}
+        - {Key: Environment, Value: Project}
+        - {Key: Owner, Value: P2}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  EC2WorkloadInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: securex-ec2-lab-role
+      Roles:
+        - !Ref EC2WorkloadRole
+
+  IRContainmentLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: securex-ir-lambda-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        # ---- Base ABAC containment policy (Stage P2 - Ahmed Ehab) ----
+        - PolicyName: securex-ir-containment-policy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: DescribeEC2AndForensicResources
+                Effect: Allow
+                Action:
+                  - ec2:DescribeInstances
+                  - ec2:DescribeIamInstanceProfileAssociations
+                  - ec2:DescribeNetworkInterfaces
+                  - ec2:DescribeSecurityGroups
+                  - ec2:DescribeTags
+                  - ec2:DescribeVolumes
+                  - ec2:DescribeSnapshots
+                Resource: "*"
+              - Sid: CreateContainmentTagsAndForensicSnapshots
+                Effect: Allow
+                Action:
+                  - ec2:CreateTags
+                  - ec2:CreateSnapshot
+                Resource: "*"
+              - Sid: QuarantineScopedSecureXInstancesOnly
+                Effect: Allow
+                Action:
+                  - ec2:DisassociateIamInstanceProfile
+                  - ec2:ModifyNetworkInterfaceAttribute
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    "aws:ResourceTag/Project": SecureX
+                    "aws:ResourceTag/Environment": Project
+                    "aws:ResourceTag/AutoContain": "true"
+              - Sid: AllowKMSForEncryptedForensicSnapshots
+                Effect: Allow
+                Action:
+                  - kms:Encrypt
+                  - kms:Decrypt
+                  - "kms:ReEncrypt*"
+                  - "kms:GenerateDataKey*"
+                  - kms:DescribeKey
+                  - kms:CreateGrant
+                Resource: !GetAtt SecureXDataKey.Arn
+        # ---- Stage P6 DELTA policy (added by Rana Abdelsalam): SSM circuit breaker + SNS alerting ----
+        - PolicyName: securex-ir-circuitbreaker-sns-policy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: AllowSSMCircuitBreakerStateAccess
+                Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                  - ssm:PutParameter
+                Resource: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/securex/ir/circuit-breaker"
+              - Sid: AllowPublishToSecurityAlertsSNS
+                Effect: Allow
+                Action:
+                  - sns:Publish
+                Resource: !Sub "arn:aws:sns:${AWS::Region}:${AWS::AccountId}:securex-security-alerts"
+      Tags:
+        - {Key: Name, Value: securex-ir-lambda-role}
+        - {Key: Project, Value: SecureX}
+        - {Key: Environment, Value: Project}
+        - {Key: Owner, Value: P2}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  VPCFlowLogsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: securex-vpc-flowlogs-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: vpc-flow-logs.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: securex-vpc-flowlogs-policy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: AllowVPCFlowLogsToCloudWatch
+                Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - logs:DescribeLogGroups
+                  - logs:DescribeLogStreams
+                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/vpc/securex-flow-logs:*"
+      Tags:
+        - {Key: Name, Value: securex-vpc-flowlogs-role}
+        - {Key: Project, Value: SecureX}
+        - {Key: Environment, Value: Project}
+        - {Key: Owner, Value: P2}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  CloudTrailLogsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: securex-audit-cloudtrail-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: securex-audit-cloudtrail-policy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: AllowCloudTrailToCloudWatch
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/cloudtrail/securex-audit-logs:*"
+      Tags:
+        - {Key: Name, Value: securex-audit-cloudtrail-role}
+        - {Key: Project, Value: SecureX}
+        - {Key: Environment, Value: Project}
+        - {Key: Owner, Value: P2}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  # ==========================================================================
+  # ==========================================================================
+  # PART 3 - S3 STORAGE, OBJECT LOCK (WORM) & AMAZON MACIE
+  # Owner: Donia Elmasry (IAM user: Donia-Elmasry)  |  Stage: P3
+  # ==========================================================================
+  # ==========================================================================
+  DataBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "securex-data-${AWS::AccountId}-top1team"
+      ObjectLockEnabled: true
+      VersioningConfiguration:
+        Status: Enabled
+      ObjectLockConfiguration:
+        ObjectLockEnabled: Enabled
+        Rule:
+          DefaultRetention:
+            Mode: COMPLIANCE
+            Days: 2
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - BucketKeyEnabled: true
+            ServerSideEncryptionByDefault:
+              SSEAlgorithm: "aws:kms"
+              KMSMasterKeyID: !GetAtt SecureXDataKey.Arn
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      Tags:
+        - {Key: Name, Value: securex-data}
+        - {Key: Project, Value: SecureX}
+        - {Key: Environment, Value: Project}
+        - {Key: Owner, Value: P3}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  EvidenceBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "securex-evidence-${AWS::AccountId}-top1team"
+      ObjectLockEnabled: true
+      VersioningConfiguration:
+        Status: Enabled
+      ObjectLockConfiguration:
+        ObjectLockEnabled: Enabled
+        Rule:
+          DefaultRetention:
+            Mode: COMPLIANCE
+            Days: 2
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - BucketKeyEnabled: true
+            ServerSideEncryptionByDefault:
+              SSEAlgorithm: "aws:kms"
+              KMSMasterKeyID: !GetAtt SecureXDataKey.Arn
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      Tags:
+        - {Key: Name, Value: securex-evidence}
+        - {Key: Project, Value: SecureX}
+        - {Key: Environment, Value: Project}
+        - {Key: Owner, Value: P3}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  AuditBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "securex-audit-${AWS::AccountId}-top1team"
+      ObjectLockEnabled: true
+      VersioningConfiguration:
+        Status: Enabled
+      ObjectLockConfiguration:
+        ObjectLockEnabled: Enabled
+        Rule:
+          DefaultRetention:
+            Mode: COMPLIANCE
+            Days: 2
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - BucketKeyEnabled: true
+            ServerSideEncryptionByDefault:
+              SSEAlgorithm: "aws:kms"
+              KMSMasterKeyID: !GetAtt SecureXDataKey.Arn
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      Tags:
+        - {Key: Name, Value: securex-audit}
+        - {Key: Project, Value: SecureX}
+        - {Key: Environment, Value: Project}
+        - {Key: Owner, Value: P3}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  DataBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref DataBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt DataBucket.Arn
+              - !Sub "${DataBucket.Arn}/*"
+            Condition:
+              Bool:
+                "aws:SecureTransport": "false"
+          - Sid: DenyUnencryptedObjectUploads
+            Effect: Deny
+            Principal: "*"
+            Action: s3:PutObject
+            Resource: !Sub "${DataBucket.Arn}/*"
+            Condition:
+              StringNotEquals:
+                "s3:x-amz-server-side-encryption": "aws:kms"
+          - Sid: DenyWrongKMSKeyUploads
+            Effect: Deny
+            Principal: "*"
+            Action: s3:PutObject
+            Resource: !Sub "${DataBucket.Arn}/*"
+            Condition:
+              StringNotEquals:
+                "s3:x-amz-server-side-encryption-aws-kms-key-id": !GetAtt SecureXDataKey.Arn
+
+  EvidenceBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref EvidenceBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt EvidenceBucket.Arn
+              - !Sub "${EvidenceBucket.Arn}/*"
+            Condition:
+              Bool:
+                "aws:SecureTransport": "false"
+          - Sid: DenyUnencryptedObjectUploads
+            Effect: Deny
+            Principal: "*"
+            Action: s3:PutObject
+            Resource: !Sub "${EvidenceBucket.Arn}/*"
+            Condition:
+              StringNotEquals:
+                "s3:x-amz-server-side-encryption": "aws:kms"
+          - Sid: DenyWrongKMSKeyUploads
+            Effect: Deny
+            Principal: "*"
+            Action: s3:PutObject
+            Resource: !Sub "${EvidenceBucket.Arn}/*"
+            Condition:
+              StringNotEquals:
+                "s3:x-amz-server-side-encryption-aws-kms-key-id": !GetAtt SecureXDataKey.Arn
+
+  AuditBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref AuditBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt AuditBucket.Arn
+              - !Sub "${AuditBucket.Arn}/*"
+            Condition:
+              Bool:
+                "aws:SecureTransport": "false"
+          - Sid: AWSCloudTrailAclCheck
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: s3:GetBucketAcl
+            Resource: !GetAtt AuditBucket.Arn
+            Condition:
+              StringEquals:
+                "aws:SourceArn": !Sub "arn:aws:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/securex-audit-trail"
+          - Sid: AWSCloudTrailWrite
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: s3:PutObject
+            Resource: !Sub "${AuditBucket.Arn}/AWSLogs/${AWS::AccountId}/*"
+            Condition:
+              StringEquals:
+                "s3:x-amz-acl": bucket-owner-full-control
+                "aws:SourceArn": !Sub "arn:aws:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/securex-audit-trail"
+
+  SecureXMacieSession:
+    Type: AWS::Macie::Session
+    Properties:
+      Status: ENABLED
+      FindingPublishingFrequency: FIFTEEN_MINUTES
+
+  # ==========================================================================
+  # ==========================================================================
+  # PART 4 - HARDENED PRIVATE EC2 COMPUTE BASELINE
+  # Owner: Ghada AboElfadl (IAM user: Ghada-AboElfadl)  |  Stage: P4
+  # Toggle with parameter EnableBaselineInstance (default "false").
+  # ==========================================================================
+  # ==========================================================================
+  SecureXBaselineInstance:
+    Type: AWS::EC2::Instance
+    Condition: EnableBaselineInstance
+    Properties:
+      ImageId: !Ref BaselineAMIId
+      InstanceType: t3.micro
+      IamInstanceProfile: !Ref EC2WorkloadInstanceProfile
+      MetadataOptions:
+        HttpTokens: required
+        HttpEndpoint: enabled
+        HttpPutResponseHopLimit: 1
+      NetworkInterfaces:
+        - DeviceIndex: "0"
+          SubnetId: !Ref AppPrivateSubnetA
+          AssociatePublicIpAddress: false
+          DeleteOnTermination: true
+          GroupSet:
+            - !Ref WorkloadSecurityGroup
+      BlockDeviceMappings:
+        - DeviceName: !Ref RootDeviceName
+          Ebs:
+            VolumeSize: 8
+            VolumeType: gp3
+            Encrypted: true
+            KmsKeyId: !GetAtt SecureXDataKey.Arn
+            DeleteOnTermination: true
+      Tags:
+        - {Key: Name, Value: securex-app-01}
+        - {Key: Project, Value: SecureX}
+        - {Key: Environment, Value: Project}
+        - {Key: Owner, Value: P4}
+        - {Key: ManagedBy, Value: CloudFormation}
+        - {Key: AutoContain, Value: "true"}
+
+  # ==========================================================================
+  # ==========================================================================
+  # PART 5 - CENTRALIZED LOGGING, TELEMETRY, GUARDDUTY & ALERTING
+  # Owner: Youssef Salem (IAM user: Youssef-Salem)  |  Stage: P5
+  # ==========================================================================
+  # ==========================================================================
+  CloudTrailLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/cloudtrail/securex-audit-logs
+      RetentionInDays: 14
+      Tags:
+        - {Key: Project, Value: SecureX}
+        - {Key: Environment, Value: Project}
+        - {Key: Owner, Value: P5}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  VPCFlowLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/vpc/securex-flow-logs
+      RetentionInDays: 14
+      Tags:
+        - {Key: Project, Value: SecureX}
+        - {Key: Environment, Value: Project}
+        - {Key: Owner, Value: P5}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  SecureXAuditTrail:
+    Type: AWS::CloudTrail::Trail
+    DependsOn: AuditBucketPolicy
+    Properties:
+      TrailName: securex-audit-trail
+      IsLogging: true
+      IsMultiRegionTrail: true
+      IncludeGlobalServiceEvents: true
+      EnableLogFileValidation: true
+      S3BucketName: !Ref AuditBucket
+      KMSKeyId: !GetAtt SecureXDataKey.Arn
+      CloudWatchLogsLogGroupArn: !GetAtt CloudTrailLogGroup.Arn
+      CloudWatchLogsRoleArn: !GetAtt CloudTrailLogsRole.Arn
+      EventSelectors:
+        - ReadWriteType: All
+          IncludeManagementEvents: true
+          DataResources:
+            - Type: AWS::S3::Object
+              Values:
+                - !Sub "arn:aws:s3:::securex-data-${AWS::AccountId}-top1team/"
+                - !Sub "arn:aws:s3:::securex-evidence-${AWS::AccountId}-top1team/"
+      Tags:
+        - {Key: Name, Value: securex-audit-trail}
+        - {Key: Project, Value: SecureX}
+        - {Key: Environment, Value: Project}
+        - {Key: Owner, Value: P5}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  SecureXVPCFlowLog:
+    Type: AWS::EC2::FlowLog
+    Properties:
+      ResourceId: !Ref SecureXVPC
+      ResourceType: VPC
+      TrafficType: ALL
+      LogDestinationType: cloud-watch-logs
+      LogGroupName: !Ref VPCFlowLogGroup
+      DeliverLogsPermissionArn: !GetAtt VPCFlowLogsRole.Arn
+      MaxAggregationInterval: 60
+      Tags:
+        - {Key: Name, Value: securex-vpc-flow-logs}
+        - {Key: Project, Value: SecureX}
+        - {Key: Environment, Value: Project}
+        - {Key: Owner, Value: P5}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  SecureXGuardDutyDetector:
+    Type: AWS::GuardDuty::Detector
+    Properties:
+      Enable: true
+      FindingPublishingFrequency: FIFTEEN_MINUTES
+      Features:
+        - Name: S3_DATA_EVENTS
+          Status: ENABLED
+      Tags:
+        - {Key: Project, Value: SecureX}
+        - {Key: Environment, Value: Project}
+        - {Key: Owner, Value: P5}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  SecureXSecurityAlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: securex-security-alerts
+      DisplayName: Secure-X Security Alerts
+      Tags:
+        - {Key: Name, Value: securex-security-alerts}
+        - {Key: Project, Value: SecureX}
+        - {Key: Environment, Value: Project}
+        - {Key: Owner, Value: P5}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  SecurityAlertsEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
+    Properties:
+      TopicArn: !Ref SecureXSecurityAlertsTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  # ==========================================================================
+  # ==========================================================================
+  # PART 6 - AUTOMATED THREAT CONTAINMENT, MULTI-AZ ALB, STANDBY ASG & CLOUDWATCH ALARMS
+  # Owner: Rana Abdelsalam (IAM user: Rana-Abdelsalam)  |  Stage: P6
+  # ==========================================================================
+  # ==========================================================================
+
+  # ---- Launch Template v2 (follows Ghada's P4 hardened baseline: IMDSv2, KMS EBS, no public IP, private SG) ----
+  SecureXLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: securex-web-lt
+      LaunchTemplateData:
+        ImageId: !Ref GoldenAMIId
+        InstanceType: t3.micro
+        IamInstanceProfile:
+          Name: !Ref EC2WorkloadInstanceProfile
+        MetadataOptions:
+          HttpTokens: required
+          HttpEndpoint: enabled
+          HttpPutResponseHopLimit: 1
+        NetworkInterfaces:
+          - DeviceIndex: 0
+            AssociatePublicIpAddress: false
+            DeleteOnTermination: true
+            Groups:
+              - !Ref WorkloadSecurityGroup
+        BlockDeviceMappings:
+          - DeviceName: !Ref RootDeviceName
+            Ebs:
+              VolumeSize: 8
+              VolumeType: gp3
+              Encrypted: true
+              KmsKeyId: !GetAtt SecureXDataKey.Arn
+              DeleteOnTermination: true
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - {Key: Name, Value: securex-app}
+              - {Key: Project, Value: SecureX}
+              - {Key: Environment, Value: Project}
+              - {Key: Owner, Value: P6}
+              - {Key: ManagedBy, Value: CloudFormation}
+              - {Key: AutoContain, Value: "true"}
+          - ResourceType: volume
+            Tags:
+              - {Key: Project, Value: SecureX}
+              - {Key: Environment, Value: Project}
+              - {Key: Owner, Value: P6}
+              - {Key: ManagedBy, Value: CloudFormation}
+              - {Key: AutoContain, Value: "true"}
+          - ResourceType: network-interface
+            Tags:
+              - {Key: Project, Value: SecureX}
+              - {Key: Environment, Value: Project}
+              - {Key: Owner, Value: P6}
+              - {Key: ManagedBy, Value: CloudFormation}
+              - {Key: AutoContain, Value: "true"}
+      TagSpecifications:
+        - ResourceType: launch-template
+          Tags:
+            - {Key: Name, Value: securex-web-lt}
+            - {Key: Project, Value: SecureX}
+            - {Key: Environment, Value: Project}
+            - {Key: Owner, Value: P6}
+            - {Key: ManagedBy, Value: CloudFormation}
+
+  SecureXInternalALB:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: securex-internal-alb
+      Scheme: internal
+      Type: application
+      IpAddressType: ipv4
+      Subnets:
+        - !Ref AppPrivateSubnetA
+        - !Ref AppPrivateSubnetB
+      SecurityGroups:
+        - !Ref ALBSecurityGroup
+      Tags:
+        - {Key: Name, Value: securex-internal-alb}
+        - {Key: Project, Value: SecureX}
+        - {Key: Environment, Value: Project}
+        - {Key: Owner, Value: P6}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  SecureXTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: securex-app-tg
+      Port: 8000
+      Protocol: HTTP
+      TargetType: instance
+      VpcId: !Ref SecureXVPC
+      HealthCheckEnabled: true
+      HealthCheckProtocol: HTTP
+      HealthCheckPort: traffic-port
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 2
+      Matcher:
+        HttpCode: "200"
+      Tags:
+        - {Key: Name, Value: securex-app-tg}
+        - {Key: Project, Value: SecureX}
+        - {Key: Environment, Value: Project}
+        - {Key: Owner, Value: P6}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  SecureXALBListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref SecureXInternalALB
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref SecureXTargetGroup
+
+  # ---- Standby Compensation ASG (Min 0 / Desired 0 / Max 3) ----
+  SecureXAutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    DependsOn:
+      - SecureXALBListener
+      - S3GatewayEndpoint
+      - SecureXDataKeyAlias
+    Properties:
+      AutoScalingGroupName: securex-app-asg
+      LaunchTemplate:
+        LaunchTemplateId: !Ref SecureXLaunchTemplate
+        Version: !GetAtt SecureXLaunchTemplate.LatestVersionNumber
+      MinSize: "0"
+      DesiredCapacity: "0"
+      MaxSize: "3"
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 120
+      VPCZoneIdentifier:
+        - !Ref AppPrivateSubnetA
+        - !Ref AppPrivateSubnetB
+      TargetGroupARNs:
+        - !Ref SecureXTargetGroup
+      Tags:
+        - {Key: Name, Value: securex-app-compensation, PropagateAtLaunch: true}
+        - {Key: Project, Value: SecureX, PropagateAtLaunch: false}
+        - {Key: Environment, Value: Project, PropagateAtLaunch: false}
+        - {Key: Owner, Value: P6, PropagateAtLaunch: false}
+        - {Key: ManagedBy, Value: CloudFormation, PropagateAtLaunch: false}
+
+  ScaleOutCompensationPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref SecureXAutoScalingGroup
+      PolicyType: SimpleScaling
+      AdjustmentType: ExactCapacity
+      ScalingAdjustment: 1
+      Cooldown: "60"
+
+  ScaleInAfterRecoveryPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref SecureXAutoScalingGroup
+      PolicyType: SimpleScaling
+      AdjustmentType: ExactCapacity
+      ScalingAdjustment: 0
+      Cooldown: "60"
+
+  CompensateUnhealthyHostAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: SecureX-Compensate-Unhealthy-Host
+      AlarmDescription: Scale out the standby compensation host when healthy targets drop below 2
+      Namespace: AWS/ApplicationELB
+      MetricName: HealthyHostCount
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      ComparisonOperator: LessThanThreshold
+      Threshold: 2
+      TreatMissingData: missing
+      Dimensions:
+        - Name: TargetGroup
+          Value: !GetAtt SecureXTargetGroup.TargetGroupFullName
+        - Name: LoadBalancer
+          Value: !GetAtt SecureXInternalALB.LoadBalancerFullName
+      AlarmActions:
+        - !Ref ScaleOutCompensationPolicy
+      Tags:
+        - {Key: Name, Value: SecureX-Compensate-Unhealthy-Host}
+        - {Key: Project, Value: SecureX}
+        - {Key: Environment, Value: Project}
+        - {Key: Owner, Value: P6}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  RemoveCompensationHostAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: SecureX-Remove-Compensation-Host
+      AlarmDescription: Scale the standby compensation host back to 0 once healthy targets exceed 2
+      Namespace: AWS/ApplicationELB
+      MetricName: HealthyHostCount
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      ComparisonOperator: GreaterThanThreshold
+      Threshold: 2
+      TreatMissingData: missing
+      Dimensions:
+        - Name: TargetGroup
+          Value: !GetAtt SecureXTargetGroup.TargetGroupFullName
+        - Name: LoadBalancer
+          Value: !GetAtt SecureXInternalALB.LoadBalancerFullName
+      AlarmActions:
+        - !Ref ScaleInAfterRecoveryPolicy
+      Tags:
+        - {Key: Name, Value: SecureX-Remove-Compensation-Host}
+        - {Key: Project, Value: SecureX}
+        - {Key: Environment, Value: Project}
+        - {Key: Owner, Value: P6}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  # ---- SSM Circuit Breaker, Containment Lambda & EventBridge ----
+  IRCircuitBreakerParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: /securex/ir/circuit-breaker
+      Type: String
+      Value: '{"count":0,"window_start":0,"tripped":false}'
+      Description: Secure-X IR containment circuit breaker state (managed by securex-ir-containment)
+      Tags:
+        Project: SecureX
+        Environment: Project
+        Owner: P6
+        ManagedBy: CloudFormation
+
+  IRContainmentFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: securex-ir-containment
+      Description: Secure-X automated threat containment (6-step quarantine and forensics)
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Role: !GetAtt IRContainmentLambdaRole.Arn
+      Timeout: 60
+      MemorySize: 256
+      Environment:
+        Variables:
+          QUARANTINE_SG_ID: !GetAtt QuarantineSecurityGroup.GroupId
+          SNS_TOPIC_ARN: !Ref SecureXSecurityAlertsTopic
+          CIRCUIT_BREAKER_PARAM: !Ref IRCircuitBreakerParameter
+      Code:
+        # NOTE: CloudFormation limits inline Code.ZipFile to 4096 chars. This is the P6 Section 13 logic,
+        # compacted (1-space indent, shortened names, comments removed) with identical 6-step behavior.
+        # The original verbatim source is kept in the appendix at the bottom of this file.
+        ZipFile: |
+          import json
+          import os
+          import time
+          import boto3
+
+          R = "us-east-1"
+          ec2 = boto3.client("ec2", region_name=R)
+          ssm = boto3.client("ssm", region_name=R)
+          sns = boto3.client("sns", region_name=R)
+          E = os.environ
+          Q = E["QUARANTINE_SG_ID"]
+          T = E["SNS_TOPIC_ARN"]
+          P = E["CIRCUIT_BREAKER_PARAM"]
+          SEV = float(E.get("SEVERITY_THRESHOLD", "7.0"))
+          MAXC = int(E.get("MAX_CONTAINMENTS_PER_WINDOW", "2"))
+          WIN = int(E.get("WINDOW_SECONDS", "600"))
+
+          def pub(subject, msg):
+           sns.publish(TopicArn=T, Subject=subject, Message=json.dumps(msg, indent=2))
+
+          def check_and_trip_circuit_breaker():
+           now = int(time.time())
+           try:
+            s = json.loads(ssm.get_parameter(Name=P)["Parameter"]["Value"])
+           except Exception:
+            s = {"count": 0, "window_start": now, "tripped": False}
+           if now - s.get("window_start", 0) > WIN:
+            s = {"count": 0, "window_start": now, "tripped": False}
+           if s.get("tripped") or s.get("count", 0) >= MAXC:
+            s["tripped"] = True
+            ssm.put_parameter(Name=P, Value=json.dumps(s), Type="String", Overwrite=True)
+            return False, s
+           return True, s
+
+          def lambda_handler(event, context):
+           d = event.get("detail", {})
+           ft = d.get("type", "UnknownFinding")
+           sev = float(d.get("severity", 0.0))
+           iid = d.get("resource", {}).get("instanceDetails", {}).get("instanceId")
+           if not iid:
+            return {"status": "SKIPPED", "reason": "No EC2 instanceId in finding"}
+           if sev < SEV:
+            pub(f"[SecureX Alert-Only] Low/Medium Finding on {iid}", {"instance_id": iid, "finding": ft, "severity": sev})
+            return {"status": "ALERT_ONLY", "instance_id": iid, "severity": sev}
+           i = ec2.describe_instances(InstanceIds=[iid])["Reservations"][0]["Instances"][0]
+           tags = {t["Key"]: t["Value"] for t in i.get("Tags", [])}
+           if not (tags.get("Project") == "SecureX" and tags.get("Environment") == "Project" and tags.get("AutoContain") == "true"):
+            return {"status": "BLOCKED_BY_ABAC", "instance_id": iid, "tags": tags}
+           ok, cb = check_and_trip_circuit_breaker()
+           if not ok:
+            pub("[SecureX CRITICAL] Circuit Breaker Tripped - Containment Halted", {"instance_id": iid, "finding": ft, "circuit_breaker": cb})
+            return {"status": "CIRCUIT_BREAKER_TRIPPED", "state": cb}
+           if event.get("dry_run"):
+            return {"status": "DRY_RUN_VALIDATED", "instance_id": iid, "tags": tags}
+           for a in ec2.describe_iam_instance_profile_associations(Filters=[{"Name": "instance-id", "Values": [iid]}]).get("IamInstanceProfileAssociations", []):
+            if a.get("State") in ("associating", "associated"):
+             ec2.disassociate_iam_instance_profile(AssociationId=a["AssociationId"])
+           eni = i["NetworkInterfaces"][0]["NetworkInterfaceId"]
+           ec2.modify_network_interface_attribute(NetworkInterfaceId=eni, Groups=[Q])
+           snaps = []
+           for m in i.get("BlockDeviceMappings", []):
+            v = m.get("Ebs", {}).get("VolumeId")
+            if v:
+             snaps.append(ec2.create_snapshot(
+              VolumeId=v,
+              Description=f"SecureX Forensic Snapshot - {iid} - {ft}",
+              TagSpecifications=[{"ResourceType": "snapshot", "Tags": [
+               {"Key": "Project", "Value": "SecureX"},
+               {"Key": "Environment", "Value": "Project"},
+               {"Key": "ForensicInstanceId", "Value": iid},
+               {"Key": "FindingType", "Value": ft}]}])["SnapshotId"])
+           ec2.create_tags(Resources=[iid], Tags=[{"Key": "Contained", "Value": "true"}, {"Key": "ContainmentFinding", "Value": ft}])
+           cb["count"] = cb.get("count", 0) + 1
+           ssm.put_parameter(Name=P, Value=json.dumps(cb), Type="String", Overwrite=True)
+           r = {"action": "CONTAINED", "instance_id": iid, "eni_id": eni, "quarantine_sg": Q,
+            "forensic_snapshots": snaps, "finding": ft, "severity": sev}
+           pub(f"[SecureX CONTAINED] Instance {iid} Isolated", r)
+           return r
+      Tags:
+        - {Key: Name, Value: securex-ir-containment}
+        - {Key: Project, Value: SecureX}
+        - {Key: Environment, Value: Project}
+        - {Key: Owner, Value: P6}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  GuardDutyContainmentRule:
+    Type: AWS::Events::Rule
+    DependsOn: SecureXSecurityAlertsTopicPolicy
+    Properties:
+      Name: securex-guardduty-containment-rule
+      Description: Routes GuardDuty findings to the Secure-X containment Lambda and the security alerts SNS topic
+      EventBusName: default
+      State: ENABLED
+      EventPattern:
+        source:
+          - aws.guardduty
+        detail-type:
+          - GuardDuty Finding
+      Targets:
+        - Id: SecureXIRContainmentLambdaTarget
+          Arn: !GetAtt IRContainmentFunction.Arn
+        - Id: SecureXSecurityAlertsSNSTarget
+          Arn: !Ref SecureXSecurityAlertsTopic
+      Tags:
+        - {Key: Project, Value: SecureX}
+        - {Key: Environment, Value: Project}
+        - {Key: Owner, Value: P6}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  GuardDutyLambdaInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref IRContainmentFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt GuardDutyContainmentRule.Arn
+
+  # SNS topic policy for the P5 topic - defined ONLY ONCE here (P5/P6 tables duplicated it)
+  SecureXSecurityAlertsTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics:
+        - !Ref SecureXSecurityAlertsTopic
+      PolicyDocument:
+        Version: "2012-10-17"
+        Id: securex-security-alerts-topic-policy
+        Statement:
+          - Sid: AllowEventBridgePublishAlerts
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref SecureXSecurityAlertsTopic
+            Condition:
+              ArnEquals:
+                "aws:SourceArn": !Sub "arn:aws:events:${AWS::Region}:${AWS::AccountId}:rule/securex-guardduty-containment-rule"
+
+# ============================================================================
+# OUTPUTS
+# ============================================================================
+Outputs:
+  VPCId:
+    Description: Secure-X VPC ID
+    Value: !Ref SecureXVPC
+  KMSKeyArn:
+    Description: ARN of alias/securex-data-key
+    Value: !GetAtt SecureXDataKey.Arn
+  DataBucketName:
+    Value: !Ref DataBucket
+  EvidenceBucketName:
+    Value: !Ref EvidenceBucket
+  AuditBucketName:
+    Value: !Ref AuditBucket
+  InternalALBDNSName:
+    Description: Use as the remote host in the SSM port-forwarding command
+    Value: !GetAtt SecureXInternalALB.DNSName
+  AutoScalingGroupName:
+    Value: !Ref SecureXAutoScalingGroup
+  SecurityAlertsTopicArn:
+    Value: !Ref SecureXSecurityAlertsTopic
+  ContainmentFunctionArn:
+    Value: !GetAtt IRContainmentFunction.Arn
+  QuarantineSecurityGroupId:
+    Value: !GetAtt QuarantineSecurityGroup.GroupId
+
+# ============================================================================
+# APPENDIX: CLI VALIDATION, DEPLOYMENT & GOLDEN AMI BAKE REFERENCE
+# ============================================================================
+#
+# ---- 1. Validate & deploy (CAPABILITY_NAMED_IAM is required: roles have fixed names) ----
+# This file is larger than the 51,200-byte inline limit, so stage it in S3 first.
+#
+#   aws s3 cp securex-full-stack.yaml s3://<your-artifact-bucket>/securex-full-stack.yaml --region us-east-1
+#
+#   aws cloudformation validate-template \
+#     --template-url https://<your-artifact-bucket>.s3.us-east-1.amazonaws.com/securex-full-stack.yaml \
+#     --region us-east-1
+#
+#   aws cloudformation deploy \
+#     --stack-name securex-full-stack \
+#     --template-file securex-full-stack.yaml \
+#     --s3-bucket <your-artifact-bucket> \
+#     --region us-east-1 \
+#     --capabilities CAPABILITY_NAMED_IAM \
+#     --parameter-overrides \
+#         GoldenAMIId=ami-0123456789abcdef0 \
+#         AlertEmail=secops@example.com \
+#         EnableBaselineInstance=false \
+#     --tags Project=SecureX Environment=Project ManagedBy=CloudFormation
+#
+# ---- 2. Golden AMI bake (the launch template has no UserData: the VPC has no internet path) ----
+# Run as root on an Amazon Linux build instance with boto3 available, then create the AMI with the
+# EBS snapshot encrypted by alias/securex-data-key
+# (or: aws ec2 copy-image --encrypted --kms-key-id alias/securex-data-key ...).
+# securex_web.py hardcodes DATA_BUCKET and KMS_KEY_ID of the original account: edit them when
+# deploying into a different account.
+#
+#   #!/bin/bash
+#   set -euo pipefail
+#   mkdir -p /opt/securex
+#   python3 -m pip install boto3 || true
+#
+#   cat > /opt/securex/securex_web.py <<'PYEOF'
+#   import datetime
+#   import urllib.request
+#   from http.server import BaseHTTPRequestHandler, HTTPServer
+#   import boto3
+#
+#   REGION = "us-east-1"
+#   DATA_BUCKET = "securex-data-471565333548-top1team"
+#   KMS_KEY_ID = "2a0d76fd-b87f-4cac-81e2-7c273436d6c9"
+#   s3 = boto3.client("s3", region_name=REGION)
+#
+#
+#   def get_imds_metadata(path):
+#       try:
+#           token_req = urllib.request.Request(
+#               "http://169.254.169.254/latest/api/token",
+#               method="PUT",
+#               headers={"X-aws-ec2-metadata-token-ttl-seconds": "21600"}
+#           )
+#           token = urllib.request.urlopen(token_req, timeout=2).read().decode()
+#           meta_req = urllib.request.Request(
+#               f"http://169.254.169.254/latest/meta-data/{path}",
+#               headers={"X-aws-ec2-metadata-token": token}
+#           )
+#           return urllib.request.urlopen(meta_req, timeout=2).read().decode()
+#       except Exception as exc:
+#           return f"unavailable ({exc})"
+#
+#
+#   class SecureXHandler(BaseHTTPRequestHandler):
+#       def do_GET(self):
+#           if self.path == "/health":
+#               self.send_response(200)
+#               self.send_header("Content-Type", "text/plain")
+#               self.end_headers()
+#               self.wfile.write(b"OK")
+#               return
+#
+#           if self.path == "/banner":
+#               try:
+#                   obj = s3.get_object(Bucket=DATA_BUCKET, Key="securex-banner.png")
+#                   data = obj["Body"].read()
+#                   self.send_response(200)
+#                   self.send_header("Content-Type", "image/png")
+#                   self.send_header("Content-Length", str(len(data)))
+#                   self.end_headers()
+#                   self.wfile.write(data)
+#               except Exception as exc:
+#                   self.send_response(500)
+#                   self.end_headers()
+#                   self.wfile.write(f"Banner error: {exc}".encode())
+#               return
+#
+#           if self.path == "/demo-write":
+#               try:
+#                   body = f"SecureX P6 Verification at {datetime.datetime.utcnow().isoformat()}Z\n".encode()
+#                   s3.put_object(
+#                       Bucket=DATA_BUCKET,
+#                       Key="demo/p4-write-test.txt",
+#                       Body=body,
+#                       ServerSideEncryption="aws:kms",
+#                       SSEKMSKeyId=KMS_KEY_ID
+#                   )
+#                   self.send_response(200)
+#                   self.send_header("Content-Type", "text/plain")
+#                   self.end_headers()
+#                   self.wfile.write(b"Scoped KMS write to demo/p4-write-test.txt SUCCEEDED")
+#               except Exception as exc:
+#                   self.send_response(403)
+#                   self.end_headers()
+#                   self.wfile.write(f"Write failed: {exc}".encode())
+#               return
+#
+#           instance_id = get_imds_metadata("instance-id")
+#           az = get_imds_metadata("placement/availability-zone")
+#           private_ip = get_imds_metadata("local-ipv4")
+#           html = f"""<!doctype html>
+#   <html>
+#   <head><title>Secure-X Zero-Trust Portal</title></head>
+#   <body style="font-family:sans-serif;background:#0f172a;color:#e2e8f0;padding:2rem;">
+#     <h1>Secure-X — Zero-Trust Cloud Architecture (TOP1 Team)</h1>
+#     <img src="/banner" alt="SecureX Banner" style="max-width:640px;border-radius:8px;" />
+#     <ul>
+#       <li><b>Instance ID:</b> {instance_id}</li>
+#       <li><b>Availability Zone:</b> {az}</li>
+#       <li><b>Private IPv4:</b> {private_ip}</li>
+#       <li><b>S3 Data Bucket:</b> {DATA_BUCKET} (Private Gateway VPCE + SSE-KMS)</li>
+#     </ul>
+#   </body>
+#   </html>"""
+#           self.send_response(200)
+#           self.send_header("Content-Type", "text/html; charset=utf-8")
+#           self.end_headers()
+#           self.wfile.write(html.encode("utf-8"))
+#
+#
+#   if __name__ == "__main__":
+#       HTTPServer(("0.0.0.0", 8000), SecureXHandler).serve_forever()
+#   PYEOF
+#
+#   cat > /etc/systemd/system/securex-web.service <<'UNITEOF'
+#   [Unit]
+#   Description=Secure-X Zero-Trust Web Portal
+#   After=network-online.target
+#   Wants=network-online.target
+#
+#   [Service]
+#   Type=simple
+#   User=root
+#   WorkingDirectory=/opt/securex
+#   ExecStart=/usr/bin/python3 /opt/securex/securex_web.py
+#   Restart=always
+#   RestartSec=3
+#
+#   [Install]
+#   WantedBy=multi-user.target
+#   UNITEOF
+#
+#   systemctl daemon-reload
+#   systemctl enable --now securex-web.service
+#   curl -s http://localhost:8000/health   # expect: OK
+#
+# ---- 3. VERBATIM containment Lambda source (P6 Section 13) - reference copy ----
+# The inline ZipFile above is a compacted equivalent (4096-char CloudFormation limit). To deploy this
+# original instead, save it as lambda_function.py, zip it, and use Code: {S3Bucket, S3Key} on IRContainmentFunction.
+#
+#   import json
+#   import os
+#   import time
+#   import boto3
+#   from botocore.exceptions import ClientError
+#
+#   ec2 = boto3.client("ec2", region_name="us-east-1")
+#   ssm = boto3.client("ssm", region_name="us-east-1")
+#   sns = boto3.client("sns", region_name="us-east-1")
+#
+#   QUARANTINE_SG_ID = os.environ.get("QUARANTINE_SG_ID", "sg-00b87fbe2fbe9501c")
+#   SNS_TOPIC_ARN = os.environ.get("SNS_TOPIC_ARN", "arn:aws:sns:us-east-1:471565333548:securex-security-alerts")
+#   CB_PARAM = os.environ.get("CIRCUIT_BREAKER_PARAM", "/securex/ir/circuit-breaker")
+#   SEVERITY_THRESHOLD = float(os.environ.get("SEVERITY_THRESHOLD", "7.0"))
+#   MAX_CONTAINMENTS_PER_WINDOW = int(os.environ.get("MAX_CONTAINMENTS_PER_WINDOW", "2"))
+#   WINDOW_SECONDS = int(os.environ.get("WINDOW_SECONDS", "600"))
+#
+#
+#   def check_and_trip_circuit_breaker():
+#       now = int(time.time())
+#       try:
+#           resp = ssm.get_parameter(Name=CB_PARAM)
+#           state = json.loads(resp["Parameter"]["Value"])
+#       except Exception:
+#           state = {"count": 0, "window_start": now, "tripped": False}
+#
+#       if now - state.get("window_start", 0) > WINDOW_SECONDS:
+#           state = {"count": 0, "window_start": now, "tripped": False}
+#
+#       if state.get("tripped") or state.get("count", 0) >= MAX_CONTAINMENTS_PER_WINDOW:
+#           state["tripped"] = True
+#           ssm.put_parameter(Name=CB_PARAM, Value=json.dumps(state), Type="String", Overwrite=True)
+#           return False, state
+#
+#       return True, state
+#
+#
+#   def lambda_handler(event, context):
+#       detail = event.get("detail", {})
+#       finding_type = detail.get("type", "UnknownFinding")
+#       severity = float(detail.get("severity", 0.0))
+#       dry_run = bool(event.get("dry_run", False))
+#
+#       instance_details = detail.get("resource", {}).get("instanceDetails", {})
+#       instance_id = instance_details.get("instanceId")
+#
+#       if not instance_id:
+#           return {"status": "SKIPPED", "reason": "No EC2 instanceId in finding"}
+#
+#       # Step 1: Severity Triage
+#       if severity < SEVERITY_THRESHOLD:
+#           sns.publish(
+#               TopicArn=SNS_TOPIC_ARN,
+#               Subject=f"[SecureX Alert-Only] Low/Medium Finding on {instance_id}",
+#               Message=json.dumps({"instance_id": instance_id, "finding": finding_type, "severity": severity}, indent=2)
+#           )
+#           return {"status": "ALERT_ONLY", "instance_id": instance_id, "severity": severity}
+#
+#       # Step 2: ABAC Tag Verification & Circuit Breaker Guardrail
+#       desc = ec2.describe_instances(InstanceIds=[instance_id])
+#       instance = desc["Reservations"][0]["Instances"][0]
+#       tags = {t["Key"]: t["Value"] for t in instance.get("Tags", [])}
+#
+#       if not (tags.get("Project") == "SecureX" and tags.get("Environment") == "Project" and tags.get("AutoContain") == "true"):
+#           return {"status": "BLOCKED_BY_ABAC", "instance_id": instance_id, "tags": tags}
+#
+#       allowed, cb_state = check_and_trip_circuit_breaker()
+#       if not allowed:
+#           sns.publish(
+#               TopicArn=SNS_TOPIC_ARN,
+#               Subject="[SecureX CRITICAL] Circuit Breaker Tripped - Containment Halted",
+#               Message=json.dumps({"instance_id": instance_id, "finding": finding_type, "circuit_breaker": cb_state}, indent=2)
+#           )
+#           return {"status": "CIRCUIT_BREAKER_TRIPPED", "state": cb_state}
+#
+#       if dry_run:
+#           return {"status": "DRY_RUN_VALIDATED", "instance_id": instance_id, "tags": tags}
+#
+#       # Step 3: Revoke IAM Instance Profile
+#       assoc_resp = ec2.describe_iam_instance_profile_associations(
+#           Filters=[{"Name": "instance-id", "Values": [instance_id]}]
+#       )
+#       for assoc in assoc_resp.get("IamInstanceProfileAssociations", []):
+#           if assoc.get("State") in ("associating", "associated"):
+#               ec2.disassociate_iam_instance_profile(AssociationId=assoc["AssociationId"])
+#
+#       # Step 4: Quarantine Network Interface
+#       eni_id = instance["NetworkInterfaces"][0]["NetworkInterfaceId"]
+#       ec2.modify_network_interface_attribute(NetworkInterfaceId=eni_id, Groups=[QUARANTINE_SG_ID])
+#
+#       # Step 5: KMS-Encrypted Forensic EBS Snapshot & Incident Tagging
+#       snapshot_ids = []
+#       for mapping in instance.get("BlockDeviceMappings", []):
+#           vol_id = mapping.get("Ebs", {}).get("VolumeId")
+#           if vol_id:
+#               snap = ec2.create_snapshot(
+#                   VolumeId=vol_id,
+#                   Description=f"SecureX Forensic Snapshot - {instance_id} - {finding_type}",
+#                   TagSpecifications=[{
+#                       "ResourceType": "snapshot",
+#                       "Tags": [
+#                           {"Key": "Project", "Value": "SecureX"},
+#                           {"Key": "Environment", "Value": "Project"},
+#                           {"Key": "ForensicInstanceId", "Value": instance_id},
+#                           {"Key": "FindingType", "Value": finding_type}
+#                       ]
+#                   }]
+#               )
+#               snapshot_ids.append(snap["SnapshotId"])
+#
+#       ec2.create_tags(
+#           Resources=[instance_id],
+#           Tags=[
+#               {"Key": "Contained", "Value": "true"},
+#               {"Key": "ContainmentFinding", "Value": finding_type}
+#           ]
+#       )
+#
+#       # Step 6: Increment Circuit Breaker & Publish SNS Containment Report
+#       cb_state["count"] = cb_state.get("count", 0) + 1
+#       ssm.put_parameter(Name=CB_PARAM, Value=json.dumps(cb_state), Type="String", Overwrite=True)
+#
+#       report = {
+#           "action": "CONTAINED",
+#           "instance_id": instance_id,
+#           "eni_id": eni_id,
+#           "quarantine_sg": QUARANTINE_SG_ID,
+#           "forensic_snapshots": snapshot_ids,
+#           "finding": finding_type,
+#           "severity": severity
+#       }
+#       sns.publish(
+#           TopicArn=SNS_TOPIC_ARN,
+#           Subject=f"[SecureX CONTAINED] Instance {instance_id} Isolated",
+#           Message=json.dumps(report, indent=2)
+#       )
+#       return report
+# ============================================================================
