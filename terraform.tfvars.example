@@ -1,3 +1,0 @@
-notification_email         = "team-email@example.com"
-manage_audit_bucket_policy = false
-containment_lambda_arn     = ""
